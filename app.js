@@ -4,7 +4,7 @@
 const SUPABASE_URL = 'https://msjyjwwlafpjpixsnbjm.supabase.co';
 const SUPABASE_KEY = 'sb_publishable_Rv9Aq6g6cU8prVxgJ5SYWw_5Q-RA8Ko';
 const BUCKET = 'comprovantes';
-const APP_VERSAO = '2026.11.24-2';  // mudar junto com versao.json a cada publicação
+const APP_VERSAO = '2026.12.04-1';  // mudar junto com versao.json a cada publicação
 
 const sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
 
@@ -193,6 +193,21 @@ function separarCidade(txt) {
   return { nome: (m ? m[1] : txt).trim(), uf: m && m[2] ? m[2].toUpperCase() : null };
 }
 const semAcento = (t) => String(t || '').normalize('NFD').replace(/[\u0300-\u036f]/g, '').toLowerCase().trim();
+// Consulta a nota na SEFAZ pelo link do QR Code (feito pelo servidor do app, função "consulta-nfce").
+// Devolve { valor, data, emitente, cnpj } ou { erro }. Nunca trava a tela: desiste em 20 s.
+const _sefaz = new Map();
+async function consultarSefaz(url) {
+  if (_sefaz.has(url)) return _sefaz.get(url);
+  const tempo = new Promise((res) => setTimeout(() => res({ erro: 'demorou demais' }), 20000));
+  const pedido = sb.functions.invoke('consulta-nfce', { body: { url } })
+    .then(({ data, error }) => (error ? { erro: 'serviço indisponível', silencioso: true } : data || {}))
+    .catch(() => ({ erro: 'sem conexão' }));
+  const r = await Promise.race([pedido, tempo]);
+  const ok = r && (r.valor || r.data) ? { valor: Number(r.valor) || null, data: r.data || null, emitente: r.emitente || '', cnpj: r.cnpj || '' } : { erro: r?.erro || 'nota não encontrada', silencioso: !!r?.silencioso };
+  if (ok.valor || ok.data) _sefaz.set(url, ok);
+  return ok;
+}
+
 // cliente digitado: usa o cadastro existente (mesmo nome) ou cadastra um novo
 async function obterCliente(txt) {
   const nome = String(txt || '').trim().replace(/\s+/g, ' ');
@@ -704,6 +719,24 @@ function formDespesa(v, d = null) {
     if (qr.data && pode('data')) { campo('data').value = qr.data; preenchidos.push('data'); }
     if (qr.valor && pode('valor')) { campo('valor').value = qr.valor.toFixed(2).replace('.', ','); preenchidos.push('valor'); }
     preenchidos.forEach((n) => campo(n).classList.add('lido'));
+    // o QR desta nota não traz valor/data: busca na SEFAZ
+    if (qr.url && (!qr.valor || !qr.data)) {
+      info.insertAdjacentHTML('beforeend', '<div class="qr-sefaz suave">🔎 Consultando a nota na SEFAZ…</div>');
+      const s = await consultarSefaz(qr.url);
+      if (!formEl.isConnected) return preenchidos;
+      const el = $('.qr-sefaz', info);
+      if (s && (s.valor || s.data)) {
+        if (s.valor && pode('valor')) { campo('valor').value = s.valor.toFixed(2).replace('.', ','); campo('valor').classList.add('lido'); if (!preenchidos.includes('valor')) preenchidos.push('valor'); }
+        if (s.data && pode('data')) { campo('data').value = s.data; campo('data').classList.add('lido'); if (!preenchidos.includes('data')) preenchidos.push('data'); }
+        qr.valor = qr.valor || s.valor; qr.data = qr.data || s.data; qr.sefaz = true;
+        el.className = 'qr-sefaz'; el.style.color = 'var(--ok)';
+        el.innerHTML = `✅ <b>Conferido na SEFAZ:</b> ${s.valor ? brl(s.valor) : ''}${s.data ? ' em ' + dataBR(s.data) : ''}`;
+      } else if (s && s.silencioso) {
+        el.remove(); // consulta indisponível: segue só com a leitura da foto
+      } else {
+        el.innerHTML = `ℹ️ A SEFAZ não respondeu agora${s && s.erro ? ` (${esc(s.erro)})` : ''}. Confira o valor pela foto ou toque em “ver na SEFAZ”.`;
+      }
+    }
     // a mesma nota já foi lançada?
     try {
       const { data: dup } = await sb.rpc('nota_ja_lancada', { p_chave: qr.chave, p_ignorar: d?.id || null });
@@ -730,7 +763,7 @@ function formDespesa(v, d = null) {
   const lerNota = async (file, forcar = false) => {
     const st = $('#ocr-status', box);
     st.textContent = '🔎 Procurando o QR Code da nota…';
-    const qr = await QRNota.lerArquivo(file);
+    let qr = await QRNota.lerArquivo(file);
     st.textContent = '🔎 Lendo a nota… (na primeira vez pode levar alguns segundos)';
     try {
       textoNota = await LeitorNota.lerArquivo(file, (p) => { st.textContent = `🔎 Lendo a nota… ${Math.round(p * 100)}%`; });
@@ -745,6 +778,24 @@ function formDespesa(v, d = null) {
       const antes = campo('categoria_id').value; sugerirCategoria();
       if (campo('categoria_id').value !== antes || (r.categoria && preenchidos.length)) preenchidos.push('categoria');
       ['data', 'valor', 'descricao'].forEach((n) => campo(n).classList.toggle('lido', preenchidos.includes(n === 'descricao' ? 'descrição' : n)));
+      // sem QR, mas a chave de acesso (44 números) saiu na foto: usa como se fosse o QR
+      if (!qr && r.chave) qr = QRNota.interpretar(r.chave);
+      // sem QR e sem chave: usa o CNPJ lido para trazer o nome e a cidade da empresa
+      if (!qr && r.cnpj) {
+        const emp = await QRNota.buscarEmpresa(r.cnpj);
+        if (emp && emp.nome && formEl.isConnected) {
+          if (pode('descricao') && (forcar || !campo('descricao').value || campo('descricao').classList.contains('lido'))) {
+            campo('descricao').value = QRNota.nomeBonito(emp.nome).slice(0, 120); campo('descricao').classList.add('lido');
+            if (!preenchidos.includes('descrição')) preenchidos.push('descrição');
+          }
+          if (emp.cidade && pode('cidade') && !campo('cidade').value) {
+            const [cid, uf] = emp.cidade.split('/'); campo('cidade').value = `${QRNota.nomeBonito(cid)}/${uf}`; campo('cidade').classList.add('lido'); preenchidos.push('cidade');
+          }
+          textoNota = `${emp.nome}\n${emp.razao}\n${emp.atividade}\n${textoNota}`;
+          const antes2 = campo('categoria_id').value; sugerirCategoria();
+          if (campo('categoria_id').value !== antes2 && !preenchidos.includes('categoria')) preenchidos.push('categoria');
+        }
+      }
       if (qr) {
         // o QR é mais confiável: data e valor dele substituem os lidos na foto
         if (qr.data) editados.delete('data'); if (qr.valor) editados.delete('valor');
@@ -798,7 +849,7 @@ function formDespesa(v, d = null) {
     arquivos.push(r.foto); desenharAnexos();
     st.textContent = '🔎 QR Code lido. Buscando os dados da empresa…';
     const pre = await aplicarQR(r.qr, true);
-    st.innerHTML = `✅ QR Code lido${pre.length ? ': <b>' + pre.join(', ') + '</b>' : ''}. ${r.qr.valor ? '' : 'Este tipo de QR não traz o valor: <b>digite o valor</b> (ou toque em “ver na SEFAZ”). '}A foto do QR ficou como comprovante, e você pode anexar também a foto da nota inteira.`;
+    st.innerHTML = `✅ QR Code lido${pre.length ? ': <b>' + pre.join(', ') + '</b>' : ''}. ${r.qr.valor ? '' : 'Não consegui o valor por este QR: <b>digite o valor</b> (ou toque em “ver na SEFAZ”). '}A foto do QR ficou como comprovante, e você pode anexar também a foto da nota inteira.`;
     if (!r.qr.valor) campo('valor').focus();
   };
   $('#b-ler', box).onclick = () => { const a = arquivos[arquivos.length - 1]; if (a) lerNota(fonteLeitura.get(a) || a, true); };

@@ -22,7 +22,12 @@
     return String(t || '').normalize('NFC').replace(/\r/g, '').replace(/[|]/g, ' ').replace(/[ \t]+/g, ' ')
       // erros comuns do OCR dentro de números: O -> 0, l/I -> 1
       .replace(/(?<=\d)[Oo]|[Oo](?=[\d]*[,.]\d{2}\b)/g, '0')
-      .replace(/(?<=\d)[lI](?=[\d,.])/g, '1');
+      .replace(/(?<=\d)[lI](?=[\d,.])/g, '1')
+      // "45 ,90" / "45. 90" / "45 90" depois de R$ -> "45,90"
+      .replace(/(\d)\s*([,.])\s+(\d{2})(?!\d)/g, '$1$2$3')
+      .replace(/(R\$\s*\d{1,4})\s(\d{2})(?!\d)/g, '$1,$2')
+      // letras trocadas nos centavos: 45,S0 -> 45,50 · 12,B9 -> 12,89
+      .replace(/(\d[,.])([\dOoSsBlI]{2})(?![\dA-Za-z])/g, (m, a, b) => a + b.replace(/[Oo]/g, '0').replace(/[Ss]/g, '5').replace(/B/g, '8').replace(/[lI]/g, '1'));
   }
   function paraNumero(s) {
     s = s.replace(/\s/g, '');
@@ -42,21 +47,56 @@
     return out;
   }
 
+  function valorDe(linhas, re) {
+    for (let i = linhas.length - 1; i >= 0; i--) {
+      const L = linhas[i].toUpperCase();
+      if (re.test(L)) {
+        let vs = valoresDaLinha(linhas[i]);
+        if (!vs.length && linhas[i + 1]) vs = valoresDaLinha(linhas[i + 1]);
+        if (vs.length) return vs[vs.length - 1];
+      }
+    }
+    return null;
+  }
+  // confere o total com os outros valores da nota: se "a pagar", "total" e "pago" discordam,
+  // vale o valor que aparece em pelo menos dois deles (o OCR às vezes troca 0 por 8)
   function acharValor(linhas) {
+    const v = acharValor1(linhas);
+    if (v === null) return v;
+    const outros = [
+      valorDe(linhas, /VALOR\s*TOTAL(?!\s*DO\s*ITEM)|TOTAL\s*DA\s*(NOTA|CONTA)|V[LR]{1,2}\.?\s*TOTAL/),
+      valorDe(linhas, /VALOR\s*(A\s*)?PAGAR|TOTAL\s*A\s*PAGAR/),
+      valorDe(linhas, /CART[AÃ]O|CR[EÉ]DITO|D[EÉ]BITO|\bPIX\b|VALOR\s*PAGO/),
+    ].filter((x) => x !== null);
+    const igual = (a, b) => Math.abs(a - b) < 0.005;
+    const contar = (x) => outros.filter((y) => igual(x, y)).length;
+    if (contar(v) >= 2) return v;
+    const maioria = outros.find((x) => !igual(x, v) && contar(x) >= 2);
+    return maioria !== undefined ? maioria : v;
+  }
+  function acharValor1(linhas) {
+    // pago em dinheiro com troco: total = pago - troco
+    const pago = valorDe(linhas, /VALOR\s*PAGO|DINHEIRO|RECEBIDO/);
+    const troco = valorDe(linhas, /TROCO/);
     const prioridades = [
-      /VALOR\s*(A\s*)?PAGAR|VALOR\s*PAGO|TOTAL\s*A\s*PAGAR/,
-      /VALOR\s*TOTAL(?!\s*DO\s*ITEM)|TOTAL\s*GERAL|TOTAL\s*R\$|^\s*TOTAL\b/,
+      /VALOR\s*(A\s*)?PAGAR|TOTAL\s*A\s*PAGAR|VL\.?\s*A\s*PAGAR|VALOR\s*L[IÍ]QUIDO|TOTAL\s*L[IÍ]QUIDO/,
+      /VALOR\s*TOTAL(?!\s*DO\s*ITEM)|TOTAL\s*DA\s*(NOTA|CONTA|NF)|VALOR\s*DA\s*NOTA|V[LR]{1,2}\.?\s*TOTAL|TOTAL\s*GERAL|TOTAL\s*R\$|^\s*TOTAL\b/,
       /\bTOTAL\b(?!\s*DE\s*ITENS)(?!.*ITEM)/,
-      /TARIFA|VALOR\b/,
+      /VALOR\s*PAGO|TARIFA|VALOR\b/,
     ];
     for (const re of prioridades) {
       for (let i = linhas.length - 1; i >= 0; i--) {
         const L = linhas[i].toUpperCase();
-        if (/SUBTOTAL|SUB TOTAL|DESCONTO|TROCO|QTD|TRIBUTOS|IMPOSTOS|LEI 12|APROX/.test(L)) continue;
+        if (/SUBTOTAL|SUB TOTAL|DESCONTO|TROCO|QTD|TRIBUTOS|IMPOSTOS|LEI 12|APROX|ACR[EÉ]SCIMO|ITENS/.test(L)) continue;
         if (re.test(L)) {
           let vs = valoresDaLinha(linhas[i]);
           if (!vs.length && linhas[i + 1] && !/TROCO|DESCONTO|CNPJ|CPF/i.test(linhas[i + 1])) vs = valoresDaLinha(linhas[i + 1]); // valor na linha de baixo
-          if (vs.length) return vs[vs.length - 1];
+          if (vs.length) {
+            const v = vs[vs.length - 1];
+            // "VALOR PAGO" com troco não é o valor da despesa
+            if (/VALOR\s*PAGO|DINHEIRO/.test(L) && troco && pago && Math.abs(v - pago) < 0.005) return Math.round((pago - troco) * 100) / 100;
+            return v;
+          }
         }
       }
     }
@@ -70,7 +110,10 @@
     const limiteAntigo = new Date(hoje); limiteAntigo.setFullYear(hoje.getFullYear() - 2);
     const datas = [];
     for (const m of texto.matchAll(/(\d{1,2})\s?[\/.-]\s?(\d{1,2})\s?[\/.-]\s?(\d{4}|\d{2})(?!\d)/g)) {
-      let [, d, mo, y] = m; d = +d; mo = +mo; y = +y;
+      let [, d, mo, y] = m;
+      if (+d > 31 && /^[689]\d$/.test(d)) d = '0' + d[1]; // OCR leu 0 como 8/6/9
+      if (+mo > 12 && /^[689]\d$/.test(mo)) mo = '0' + mo[1];
+      d = +d; mo = +mo; y = +y;
       if (y < 100) y += 2000;
       if (mo < 1 || mo > 12 || d < 1 || d > 31) continue;
       const dt = new Date(y, mo - 1, d, 12);
@@ -79,6 +122,17 @@
       datas.push(dt);
     }
     if (!datas.length) return null;
+    // prefere a data ao lado de "EMISSÃO"/"DATA"; depois a que vem com horário; senão a primeira
+    const linhaDe = (re) => { for (const l of texto.split('\n')) if (re.test(l.toUpperCase())) { const d = acharData(l.replace(re, ' '), hojeISO); if (d) return d; } return null; };
+    if (!acharData._dentro) {
+      acharData._dentro = true;
+      try {
+        const emissao = linhaDe(/EM[1IL]?ISS[AÃ]O|EMITID|DT\.?\s*EMIS|DATA\s*(DE\s*)?EMIS/) || linhaDe(/\bDATA\b|\bDT\b/);
+        if (emissao) return emissao;
+        const comHora = texto.match(/(\d{1,2}\/\d{1,2}\/\d{2,4})\s+\d{1,2}:\d{2}/);
+        if (comHora) { const d = acharData(comHora[1], hojeISO); if (d) return d; }
+      } finally { acharData._dentro = false; }
+    }
     const dt = datas[0]; // a primeira data costuma ser a de emissão
     return dt.getFullYear() + '-' + String(dt.getMonth() + 1).padStart(2, '0') + '-' + String(dt.getDate()).padStart(2, '0');
   }
@@ -94,8 +148,43 @@
     return '';
   }
 
+  // CNPJ do emitente (confere os dígitos verificadores)
+  function cnpjValido(c) {
+    if (!/^\d{14}$/.test(c) || /^(\d)\1+$/.test(c)) return false;
+    const dv = (base) => { let s = 0, p = base.length - 7; for (const ch of base) { s += +ch * p--; if (p < 2) p = 9; } const r = s % 11; return r < 2 ? 0 : 11 - r; };
+    const b = c.slice(0, 12), d1 = dv(b), d2 = dv(b + d1);
+    return c.endsWith(String(d1) + d2);
+  }
+  function acharCnpj(texto) {
+    const cands = [];
+    for (const m of texto.matchAll(/(\d{2})\s?[.,]?\s?(\d{3})\s?[.,]?\s?(\d{3})\s?[\/|l1I]?\s?(\d{4})\s?[-–.]?\s?(\d{2})(?!\d)/g)) {
+      const c = m.slice(1).join('');
+      if (cnpjValido(c)) cands.push({ c, cnpjLinha: /CNPJ/i.test(texto.slice(Math.max(0, m.index - 25), m.index)) });
+    }
+    if (!cands.length) return null;
+    return (cands.find((x) => x.cnpjLinha) || cands[0]).c; // o primeiro CNPJ costuma ser o do emitente
+  }
+  // chave de acesso de 44 números impressa no cupom / DANFE (em blocos de 4)
+  function acharChave(texto) {
+    const so = texto.replace(/[ \t.]/g, '');
+    for (const m of so.matchAll(/\d{44}/g)) if (chaveOk(m[0])) return m[0];
+    const ls = texto.split('\n').map((l) => l.replace(/\D/g, ''));
+    for (let i = 0; i < ls.length; i++) {
+      if (ls[i].length === 44 && chaveOk(ls[i])) return ls[i];
+      const junto = ls[i] + (ls[i + 1] || ''); // chave impressa em duas linhas
+      if (ls[i].length >= 16 && junto.length === 44 && chaveOk(junto)) return junto;
+    }
+    return null;
+  }
+  function chaveOk(ch) {
+    let soma = 0, peso = 2;
+    for (let i = 42; i >= 0; i--) { soma += +ch[i] * peso; peso = peso === 9 ? 2 : peso + 1; }
+    const r = soma % 11; return (r < 2 ? 0 : 11 - r) === +ch[43] && +ch.slice(0, 2) >= 11 && +ch.slice(0, 2) <= 53;
+  }
+
   function sugerirCategoria(texto, grupo) {
-    const T = texto.toUpperCase();
+    // endereços de site (www.sef.sc.gov.br…) não contam: "BR" ali não é posto BR
+    const T = texto.replace(/(https?:\/\/|www\.)\S+|\S+\.gov\.br\S*/gi, ' ').toUpperCase();
     for (const [re, mapa] of CATEGORIAS_CHAVE) {
       if (re.test(T)) return mapa[grupo] || null;
     }
@@ -111,6 +200,8 @@
       valor: acharValor(linhas),
       descricao: acharEstabelecimento(linhas),
       categoria: sugerirCategoria(t, grupo),
+      cnpj: acharCnpj(t),
+      chave: acharChave(t),
     };
   }
 
@@ -127,27 +218,93 @@
     });
     return _tess;
   }
-  async function prepararImagem(file) {
-    // reduz e passa para tons de cinza com mais contraste — melhora a leitura
-    const bmp = await createImageBitmap(file);
-    const max = 1800, k = Math.min(1, max / Math.max(bmp.width, bmp.height));
+  // Prepara a foto: corrige a orientação, aumenta foto pequena, tons de cinza com contraste
+  // e (2ª tentativa) preto e branco por região — ajuda muito em cupom térmico apagado ou com sombra.
+  async function carregarBitmap(file) {
+    try { return await createImageBitmap(file, { imageOrientation: 'from-image' }); } catch { return createImageBitmap(file); }
+  }
+  function desenhar(bmp, giro = 0) {
+    const maxLado = 2400, minLado = 1100;
+    let k = Math.min(1, maxLado / Math.max(bmp.width, bmp.height));
+    if (Math.min(bmp.width, bmp.height) * k < minLado) k = Math.min(2.5, minLado / Math.min(bmp.width, bmp.height));
+    const w = Math.round(bmp.width * k), h = Math.round(bmp.height * k);
     const c = document.createElement('canvas');
-    c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
-    const g = c.getContext('2d');
+    const deitado = giro % 180 !== 0;
+    c.width = deitado ? h : w; c.height = deitado ? w : h;
+    const g = c.getContext('2d', { willReadFrequently: true });
+    g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+    g.translate(c.width / 2, c.height / 2); g.rotate((giro * Math.PI) / 180);
     g.filter = 'grayscale(1) contrast(1.35)';
-    g.drawImage(bmp, 0, 0, c.width, c.height);
+    g.drawImage(bmp, -w / 2, -h / 2, w, h);
     return c;
   }
-  async function lerImagem(file, aoProgresso) {
+  // limiarização adaptativa (Bradley): cada ponto comparado com a média da vizinhança
+  function pretoEBranco(c) {
+    const g = c.getContext('2d', { willReadFrequently: true });
+    const { width: w, height: h } = c;
+    const img = g.getImageData(0, 0, w, h), px = img.data;
+    const cinza = new Uint8ClampedArray(w * h);
+    for (let i = 0, j = 0; j < cinza.length; i += 4, j++) cinza[j] = (px[i] * 0.299 + px[i + 1] * 0.587 + px[i + 2] * 0.114) | 0;
+    const soma = new Float64Array((w + 1) * (h + 1));
+    for (let y = 1; y <= h; y++) { let lin = 0; for (let x = 1; x <= w; x++) { lin += cinza[(y - 1) * w + x - 1]; soma[y * (w + 1) + x] = soma[(y - 1) * (w + 1) + x] + lin; } }
+    const r = Math.max(8, Math.round(Math.min(w, h) / 24)), t = 0.13;
+    for (let y = 0; y < h; y++) {
+      const y1 = Math.max(0, y - r), y2 = Math.min(h - 1, y + r);
+      for (let x = 0; x < w; x++) {
+        const x1 = Math.max(0, x - r), x2 = Math.min(w - 1, x + r);
+        const n = (x2 - x1 + 1) * (y2 - y1 + 1);
+        const s = soma[(y2 + 1) * (w + 1) + x2 + 1] - soma[y1 * (w + 1) + x2 + 1] - soma[(y2 + 1) * (w + 1) + x1] + soma[y1 * (w + 1) + x1];
+        const v = cinza[y * w + x] * n <= s * (1 - t) ? 0 : 255, k = (y * w + x) * 4;
+        px[k] = px[k + 1] = px[k + 2] = v;
+      }
+    }
+    const c2 = document.createElement('canvas'); c2.width = w; c2.height = h;
+    c2.getContext('2d').putImageData(img, 0, 0);
+    return c2;
+  }
+  async function prepararImagem(file) { return desenhar(await carregarBitmap(file)); }
+
+  async function obterWorker(aoProgresso) {
     const T = await carregarTesseract();
     if (!_worker) {
       _worker = await T.createWorker('por', 1, {
-        logger: (m) => { if (aoProgresso && m.status === 'recognizing text') aoProgresso(m.progress); },
+        logger: (m) => { if (_worker && _worker._aoProgresso && m.status === 'recognizing text') _worker._aoProgresso(m.progress); },
       });
+      // PSM 4: uma coluna de texto de tamanhos variados — o formato do cupom fiscal
+      await _worker.setParameters({ tessedit_pageseg_mode: '4', preserve_interword_spaces: '1' });
     }
-    const img = await prepararImagem(file);
-    const { data } = await _worker.recognize(img);
-    return data.text || '';
+    _worker._aoProgresso = aoProgresso;
+    return _worker;
+  }
+  // nota de 0 a 100 para escolher a melhor leitura
+  function pontuar(texto, conf) {
+    const r = interpretar(texto);
+    return (conf || 0) + (r.valor ? 25 : 0) + (r.data ? 10 : 0) + (r.cnpj ? 10 : 0) + (r.chave ? 10 : 0);
+  }
+  async function lerImagem(file, aoProgresso) {
+    const w = await obterWorker();
+    const bmp = await carregarBitmap(file);
+    const tentativas = [
+      ['normal', () => desenhar(bmp, 0)],
+      ['preto e branco', () => pretoEBranco(desenhar(bmp, 0))],
+      ['girada', () => desenhar(bmp, bmp.width > bmp.height ? 90 : 0)], // foto do cupom deitada
+      ['girada ao contrário', () => desenhar(bmp, bmp.width > bmp.height ? 270 : 180)],
+    ];
+    let melhor = null;
+    for (let i = 0; i < tentativas.length; i++) {
+      const [, fazer] = tentativas[i];
+      if (i === 2 && bmp.width <= bmp.height && melhor && melhor.conf > 40) break; // em pé e legível: não precisa girar
+      w._aoProgresso = aoProgresso ? (p) => aoProgresso((i + p) / (melhor && melhor.bom ? i + 1 : tentativas.length)) : null;
+      const { data } = await w.recognize(fazer());
+      const texto = data.text || '';
+      const nota = pontuar(texto, data.confidence);
+      const r = interpretar(texto);
+      const atual = { texto, conf: data.confidence, nota, bom: !!(r.valor && r.data && data.confidence >= 60) };
+      if (!melhor || atual.nota > melhor.nota) melhor = atual;
+      if (melhor.bom) break; // já achou valor e data com boa confiança
+    }
+    if (aoProgresso) aoProgresso(1);
+    return melhor ? melhor.texto : '';
   }
 
   // ----- PDF: usa o texto do próprio arquivo (nota eletrônica) ou lê a imagem da 1ª página (digitalizada) -----
